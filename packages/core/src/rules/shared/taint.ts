@@ -13,7 +13,7 @@
  *     shape reaches arithmetic directly, left instead in a variable for these rules to follow.
  */
 
-import { clearedByExit, type Site } from "./exits.ts";
+import { clearedAfterFill, type Site } from "./exits.ts";
 import { isKeyLookup } from "./keys.ts";
 import { aggregatesIn, readSubquery, rowWitness } from "./subqueries.ts";
 import { statementSetTargets } from "./writes.ts";
@@ -233,9 +233,9 @@ export function nullableSources(ctx: WithStatements): Map<string, Origin> {
     });
   }
 
-  // A variable whose every source is followed by a NULL check that leaves the routine cannot be NULL
-  // below it. See `exits.ts` for exactly what counts.
-  for (const name of clearedByExit(ctx, sites)) tainted.delete(name);
+  // A variable whose every source is followed by a NULL check that leaves the routine, or by a reset
+  // to a literal, cannot be NULL below it. See `exits.ts` for exactly what counts.
+  for (const name of clearedAfterFill(ctx, sites)) tainted.delete(name);
 
   return tainted;
 }

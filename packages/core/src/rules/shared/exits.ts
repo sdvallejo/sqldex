@@ -22,6 +22,12 @@
  * first arm always leaves. A variable is untainted only when **every** source of it is cleared: a
  * second, unchecked `SELECT … INTO v` reopens the question.
  *
+ * A self-reset clears a source too: `SET v = COALESCE(v, 0)` (or `IFNULL`, or `:=`, or as a later
+ * assignment of a multi-assignment `SET`), in the source's own block, after it and before any other
+ * mention of `v`, with a number or a string as the only fallback. `COALESCE(v, NULL)`, a fallback
+ * that is a variable or an expression, a third argument, an expression as the first argument, and a
+ * reset inside an `IF` arm do not count. Each source is cleared by either shape, mixed freely.
+ *
  * A `SELECT … INTO` with no `GROUP BY` can also be cleared by a check on **another** aggregate of the
  * same statement. `SELECT SUM(x), JSON_ARRAYAGG(y) INTO v_sum, v_list …` followed by
  * `IF v_list IS NULL THEN LEAVE …` proves a row was found, which is the whole reason `v_sum` would
@@ -52,6 +58,7 @@
 
 import { kw, kwAny, punct, unquote } from "../../syntax/fast/tok.ts";
 import { ifStatements, isControlIf, type IfStatement } from "./branches.ts";
+import { statementSetTargets } from "./writes.ts";
 import type { Dialect } from "../../dialects/dialect.ts";
 import type { Token, TokenRange } from "../../syntax/types.ts";
 
@@ -255,6 +262,31 @@ function asksNull(ctx: Scope, cond: TokenRange, name: string): boolean {
   return asked;
 }
 
+/**
+ * Does the `SET` target at `at` reset `name` to itself or a literal: `v = COALESCE(v, <literal>)`
+ * or `IFNULL`?
+ *
+ * The caller has already established that `at` is a target of a `SET` statement, not of the `SET`
+ * clause of an `UPDATE`, where the same spelling writes a column. Exactly two arguments, the first
+ * the bare variable, the second a number (a leading `-` allowed) or a string: a fallback of `NULL`,
+ * a variable or an expression does not promise a value.
+ */
+function resetsToLiteral(ctx: Scope, at: number, name: string): boolean {
+  const { tokens, dialect } = ctx;
+  if (!punct(tokens[at + 1], "=") && !punct(tokens[at + 1], ":=")) return false;
+  const fn = tokens[at + 2];
+  if (!kw(fn, "COALESCE") && !kw(fn, "IFNULL")) return false;
+  if (!punct(tokens[at + 3], "(")) return false;
+  const arg = tokens[at + 4];
+  if (arg?.t !== "id" || arg.q || dialect.foldIdentifier(arg.v, false) !== name) return false;
+  if (!punct(tokens[at + 5], ",")) return false;
+  let j = at + 6;
+  if (punct(tokens[j], "-")) j++;
+  const fallback = tokens[j];
+  if (fallback?.t !== "num" && fallback?.t !== "str") return false;
+  return punct(tokens[j + 1], ")");
+}
+
 /** One place a variable is filled from a source of NULL. */
 export interface Site {
   /** The token index of the target. */
@@ -266,11 +298,12 @@ export interface Site {
 }
 
 /**
- * The folded names whose every source in `sites` is followed by a NULL check that leaves.
+ * The folded names whose every source in `sites` is followed by a NULL check that leaves, or by a
+ * self-reset to a literal.
  *
  * `sites` maps a name to each place it is filled from a source of NULL.
  */
-export function clearedByExit(ctx: Scope, sites: ReadonlyMap<string, readonly Site[]>): Set<string> {
+export function clearedAfterFill(ctx: Scope, sites: ReadonlyMap<string, readonly Site[]>): Set<string> {
   const cleared = new Set<string>();
   if (sites.size === 0) return cleared;
 
@@ -279,6 +312,7 @@ export function clearedByExit(ctx: Scope, sites: ReadonlyMap<string, readonly Si
   const ifs = new Map<number, IfStatement>(ifStatements(tokens, body.from, body.to).map((f) => [f.ifIdx, f]));
   const label = outerLabel(ctx);
   const handlers = continueHandlers(ctx);
+  const setTargets = statementSetTargets(tokens, body.from, body.to);
 
   for (const [name, at] of sites) {
     const every = at.every(({ at: site, siblings, end }) => {
@@ -308,7 +342,7 @@ export function clearedByExit(ctx: Scope, sites: ReadonlyMap<string, readonly Si
         // Any other mention of the variable is a read (or a rewrite) the check did not precede.
         if (t.t === "id" && !t.q) {
           const folded = dialect.foldIdentifier(t.v, false);
-          if (folded === name) return false;
+          if (folded === name) return before[k] === level && setTargets.has(i) && resetsToLiteral(ctx, i, name);
           if (end !== undefined && i > end) live.delete(folded);
         }
       }

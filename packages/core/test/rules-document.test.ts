@@ -1443,6 +1443,84 @@ test("a check inside the arm the source sits in clears it, and one in another bl
   assert.equal(run(nullableVariableInPredicate, wrap(elsewhere)).length, 1);
 });
 
+// ------------------------------------------------ a self-reset to a literal clears the taint
+
+/** A procedure that fills `v_disc` from a nullable column, then runs `lines`. */
+function filled(...lines: string[]): string {
+  return body(
+    "  DECLARE v_disc decimal(10,2);",
+    "  DECLARE v_other decimal(10,2);",
+    "  SELECT discount INTO v_disc FROM orders WHERE order_id = p_order;",
+    ...lines,
+  );
+}
+
+const FILL = "  SELECT discount INTO v_disc FROM orders WHERE order_id = p_order;";
+
+test("a COALESCE reset to a number right after the fill clears arithmetic, a != and a CONCAT", () => {
+  const reset = "  SET v_disc = COALESCE(v_disc, 0);";
+  assert.deepEqual(run(nullableIntoArithmetic, filled(reset, "  SELECT v_disc + 1;")), []);
+  assert.deepEqual(run(nullableVariableInPredicate, filled(reset, "  IF v_disc != 0 THEN SELECT 1; END IF;")), []);
+  assert.deepEqual(run(nullableVariableInConcat, filled(reset, "  SELECT CONCAT('discount: ', v_disc);")), []);
+  // The same reads without the reset are reported.
+  assert.equal(run(nullableIntoArithmetic, filled("  SELECT v_disc + 1;")).length, 1);
+  assert.equal(run(nullableVariableInPredicate, filled("  IF v_disc != 0 THEN SELECT 1; END IF;")).length, 1);
+  assert.equal(run(nullableVariableInConcat, filled("  SELECT CONCAT('discount: ', v_disc);")).length, 1);
+});
+
+test("IFNULL with a string, a := and a multi-assignment SET are resets too", () => {
+  const read = "  SELECT CONCAT('discount: ', v_disc);";
+  assert.deepEqual(run(nullableVariableInConcat, filled("  SET v_disc = IFNULL(v_disc, '');", read)), []);
+  assert.deepEqual(run(nullableVariableInConcat, filled("  SET v_disc := COALESCE(v_disc, -1);", read)), []);
+  assert.deepEqual(run(nullableVariableInConcat, filled("  SET v_other = 1, v_disc = COALESCE(v_disc, 0);", read)), []);
+});
+
+test("a reset to NULL, to a variable, or with three arguments clears nothing", () => {
+  const read = "  SELECT CONCAT('discount: ', v_disc);";
+  assert.equal(run(nullableVariableInConcat, filled("  SET v_disc = COALESCE(v_disc, NULL);", read)).length, 1);
+  assert.equal(run(nullableVariableInConcat, filled("  SET v_disc = COALESCE(v_disc, v_other);", read)).length, 1);
+  assert.equal(run(nullableVariableInConcat, filled("  SET v_disc = COALESCE(v_disc, v_other, 0);", read)).length, 1);
+  assert.equal(run(nullableVariableInConcat, filled("  SET v_disc = COALESCE(v_disc, 0, 1);", read)).length, 1);
+});
+
+test("a reset whose first argument is an expression clears nothing", () => {
+  const src = filled("  SET v_disc = COALESCE(v_disc + 1, 0);", "  SELECT CONCAT('discount: ', v_disc);");
+  assert.equal(run(nullableVariableInConcat, src).length, 1);
+});
+
+test("the SET clause of an UPDATE writes a column, not the variable, and clears nothing", () => {
+  const read = "  SELECT CONCAT('discount: ', v_disc);";
+  const direct = "  UPDATE orders SET v_disc = COALESCE(v_disc, 0) WHERE order_id = p_order;";
+  const later = "  UPDATE orders SET status = 1, v_disc = COALESCE(v_disc, 0) WHERE order_id = p_order;";
+  assert.equal(run(nullableVariableInConcat, filled(direct, read)).length, 1);
+  assert.equal(run(nullableVariableInConcat, filled(later, read)).length, 1);
+});
+
+test("a reset inside an IF arm clears nothing", () => {
+  const src = filled(
+    "  IF p_order > 0 THEN",
+    "    SET v_disc = COALESCE(v_disc, 0);",
+    "  END IF;",
+    "  SELECT CONCAT('discount: ', v_disc);",
+  );
+  assert.equal(run(nullableVariableInConcat, src).length, 1);
+});
+
+test("a read between the fill and the reset is still reported", () => {
+  const src = filled("  SELECT v_disc + 1;", "  SET v_disc = COALESCE(v_disc, 0);");
+  assert.equal(run(nullableIntoArithmetic, src).length, 1);
+});
+
+test("a variable filled twice is cleared only when each fill is followed by a reset", () => {
+  const reset = "  SET v_disc = COALESCE(v_disc, 0);";
+  const read = "  SELECT CONCAT('discount: ', v_disc);";
+  assert.equal(run(nullableVariableInConcat, filled(reset, FILL, read)).length, 1);
+  assert.deepEqual(run(nullableVariableInConcat, filled(reset, FILL, reset, read)), []);
+  // One fill cleared by a leaving check and the other by a reset.
+  const guard = "  IF v_disc IS NULL THEN SIGNAL SQLSTATE '45000'; END IF;";
+  assert.deepEqual(run(nullableVariableInConcat, filled(guard, FILL, reset, read)), []);
+});
+
 // ------------------------------------------------ nullable through a variable, into a CONCAT
 
 test("one NULL argument takes the whole CONCAT with it", () => {

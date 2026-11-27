@@ -38,8 +38,14 @@ In a \`SELECT … INTO\` with no \`GROUP BY\`, a leaving check on *another* aggr
 statement — \`JSON_ARRAYAGG\` included — proves a row was found, which clears the no-rows taint of
 every aggregate in it; it never clears a nullable column, which no row count rules out.
 
-**What it does not model:** a later assignment from a source that cannot be NULL does not clear the
-taint, because that needs the flow analysis \`routine/variable-never-assigned\` deliberately stops
+**A self-reset clears it the same way.** \`SET v = COALESCE(v, 0)\` — or \`IFNULL\`, with a number or
+a string as the only fallback — in the block of each fill, right after it and before anything reads
+\`v\`, leaves nothing for a later read to see as NULL. A fallback of \`NULL\`, a variable or an
+expression does not, nor does a reset inside an \`IF\` arm, which a path can skip, nor the \`SET\`
+clause of an \`UPDATE\`, which writes a column of that name and leaves the variable as it was.
+
+**What it does not model:** any other later assignment, even from a source that cannot be NULL,
+does not clear the taint, because that needs the flow analysis \`routine/variable-never-assigned\` deliberately stops
 short of. The exchange is worth naming — the rule can be wrong about a variable that was tainted and
 then fixed, and in return it is never wrong about what tainted it.
 

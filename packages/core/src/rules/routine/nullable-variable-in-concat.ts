@@ -49,8 +49,13 @@ What it deliberately leaves alone:
     statement — \`JSON_ARRAYAGG\` included — proves a row was found, which clears the no-rows taint of
     every aggregate in it; it never clears a nullable column, which no row count rules out.
 
-**What it does not model**, and this it shares with the arithmetic rule: a later assignment from a
-source that cannot be NULL does not clear the taint. That needs flow analysis this backend does not
+**A self-reset clears it too.** \`SET v = COALESCE(v, 0)\` — or \`IFNULL\`, with a number or a string
+as the only fallback — in the block of each fill, right after it and before anything reads \`v\`, is
+the same guarantee as a leaving check. A \`NULL\` or non-literal fallback, a reset inside an \`IF\`
+arm, or the \`SET\` clause of an \`UPDATE\` (which writes a column) is not.
+
+**What it does not model**, and this it shares with the arithmetic rule: any other later assignment,
+even from a source that cannot be NULL, does not clear the taint. That needs flow analysis this backend does not
 do, and the exchange is worth naming — it can be wrong about a variable that was tainted and then
 fixed, and in return it is never wrong about what tainted it.
 
